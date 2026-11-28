@@ -82,14 +82,53 @@ class ExecutionAction(ABC):
 
 
 class RemoveTorrentAction(ExecutionAction):
-    """Remove a torrent from qBittorrent."""
+    """Remove a torrent from qBittorrent through the CleanupGate.
+
+    The gate is the single authorisation point for deletions: the same one the
+    controlled cleanup path uses. When it blocks (or when cleanup execution is
+    disabled) no qBittorrent call and no database removal happens.
+    """
 
     action_type = "RemoveTorrent"
 
+    def __init__(
+        self,
+        config: Config,
+        verifier: ActionVerifier | None = None,
+        *,
+        gate: Any | None = None,
+    ):
+        super().__init__(config, verifier)
+        self._gate = gate
+
+    def _resolve_gate(self) -> Any:
+        if self._gate is not None:
+            return self._gate
+        from ..cleanup_execution import execution_gate
+
+        return execution_gate(self.config)
+
     def execute(self, torrent_hash: str, params: dict[str, Any]) -> dict[str, Any]:
+        from ..cleanup_execution import media_id_for_qbit_hash
         from ..collectors import qbittorrent
 
         delete_files = params.get("delete_files", False)
+        media_id = str(params.get("media_id") or "")
+        if not media_id:
+            media_id = media_id_for_qbit_hash(torrent_hash)
+        confirmation = str(params.get("confirmation") or "")
+
+        verdict = self._resolve_gate().check(media_id, torrent_hash, confirmation)
+        if not verdict.ok:
+            return {
+                "error": (
+                    "CleanupGate blocked torrent removal: "
+                    + " | ".join(verdict.blocked_reasons)
+                ),
+                "blocked": True,
+                "blocking_reasons": list(verdict.blocked_reasons),
+            }
+
         result = qbittorrent.delete_torrents(
             self.config,
             [torrent_hash],

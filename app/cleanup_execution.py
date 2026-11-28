@@ -12,7 +12,8 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from . import db
-from .cleanup_review import SAFE_REVIEW, build_cleanup_review
+from .cleanup_gate import CleanupGate, execution_config
+from .cleanup_review import build_cleanup_review
 from .collectors import qbittorrent
 from .config import Config
 
@@ -27,31 +28,8 @@ def _utcnow() -> str:
 
 
 def _execution_config(config: Config) -> dict[str, Any]:
-    section = config.section("cleanup_execution")
-    return {
-        "enabled": bool(section.get("enabled", False)),
-        "allow_single_item_execution": bool(
-            section.get("allow_single_item_execution", False)
-        ),
-        "allow_batch_execution": bool(section.get("allow_batch_execution", False)),
-        "require_confirmation_phrase": bool(
-            section.get("require_confirmation_phrase", True)
-        ),
-        "require_batch_dry_run": bool(section.get("require_batch_dry_run", True)),
-        "max_items_per_request": int(section.get("max_items_per_request", 1)),
-        "max_batch_items": int(section.get("max_batch_items", 5)),
-        "allowed_review_class": section.get("allowed_review_class", SAFE_REVIEW),
-        "allowed_match_strengths": list(
-            section.get(
-                "allowed_match_strengths",
-                [
-                    "Exact Hash/DownloadId Match",
-                    "Exact Library Path Match",
-                    "Filename + Size Match",
-                ],
-            )
-        ),
-    }
+    """Resolve cleanup_execution config; CleanupGate owns the canonical mapping."""
+    return execution_config(config)
 
 
 def config_status(config: Config) -> dict[str, Any]:
@@ -86,21 +64,164 @@ def _find_candidate(
     return None
 
 
-def _live_torrent_present(config: Config, qbit_hash: str) -> tuple[bool, dict[str, Any]]:
-    ok, error, torrents = qbittorrent.fetch_torrents_raw(config)
-    if not ok:
-        return False, {"ok": False, "error": error}
-    target = str(qbit_hash or "").lower()
-    for torrent in torrents:
-        if str(torrent.get("hash") or "").lower() == target:
-            return True, {
-                "ok": True,
-                "hash": target,
-                "name": torrent.get("name"),
-                "state": torrent.get("state"),
-                "save_path": torrent.get("save_path"),
-            }
-    return False, {"ok": True, "hash": target, "error": "torrent not present"}
+class ReviewCandidateSource:
+    """Adapter: cleanup review candidates for one evidence snapshot.
+
+    The gate must not import ``app.db``; this adapter is the only place the
+    evidence lists are read, and it reads them lazily so a gate built for a
+    blocked call never pays for the projection.
+    """
+
+    def __init__(
+        self,
+        *,
+        cleanup_events: list[dict[str, Any]],
+        import_events: list[dict[str, Any]],
+        library_artifacts: list[dict[str, Any]],
+        traces: list[dict[str, Any]],
+        config: Config,
+    ):
+        self._cleanup_events = cleanup_events
+        self._import_events = import_events
+        self._library_artifacts = library_artifacts
+        self._traces = traces
+        self._config = config
+        self._candidates: list[dict[str, Any]] | None = None
+
+    @classmethod
+    def from_db(cls, config: Config) -> "ReviewCandidateSource":
+        """Snapshot the persisted evidence for callers that have no lists."""
+        return cls(
+            cleanup_events=db.all_cleanup_events(),
+            import_events=db.all_import_events(),
+            library_artifacts=db.all_library_artifacts(),
+            traces=db.all_traces(),
+            config=config,
+        )
+
+    def _projection(self) -> list[dict[str, Any]]:
+        if self._candidates is None:
+            self._candidates = build_cleanup_review(
+                self._cleanup_events,
+                self._import_events,
+                self._library_artifacts,
+                self._traces,
+                self._config,
+            )
+        return self._candidates
+
+    def candidate_for(self, media_id: str) -> dict[str, Any] | None:
+        for candidate in self._projection():
+            if str(candidate.get("media_id")) == str(media_id):
+                return candidate
+        return None
+
+
+class QbittorrentTorrentClient:
+    """Adapter: live qBittorrent torrent state for the gate."""
+
+    def __init__(self, config: Config):
+        self._config = config
+
+    def torrent_status(self, qbit_hash: str) -> dict[str, Any]:
+        ok, error, torrents = qbittorrent.fetch_torrents_raw(self._config)
+        target = str(qbit_hash or "").lower()
+        if not ok:
+            return {"present": False, "ok": False, "error": error}
+        for torrent in torrents:
+            if str(torrent.get("hash") or "").lower() == target:
+                return {
+                    "present": True,
+                    "ok": True,
+                    "hash": target,
+                    "name": torrent.get("name"),
+                    "state": torrent.get("state"),
+                    "save_path": torrent.get("save_path"),
+                }
+        return {
+            "present": False,
+            "ok": True,
+            "hash": target,
+            "error": "torrent not present",
+        }
+
+
+def _live_torrent_present(
+    config: Config, qbit_hash: str
+) -> tuple[bool, dict[str, Any]]:
+    """Legacy postcheck helper; delegates to the torrent adapter."""
+    status = QbittorrentTorrentClient(config).torrent_status(qbit_hash)
+    present = bool(status.pop("present", False))
+    return present, status
+
+
+def cleanup_gate(
+    config: Config,
+    *,
+    cleanup_events: list[dict[str, Any]] | None = None,
+    import_events: list[dict[str, Any]] | None = None,
+    library_artifacts: list[dict[str, Any]] | None = None,
+    traces: list[dict[str, Any]] | None = None,
+    candidate_source: Any | None = None,
+    torrent_client: Any | None = None,
+    require_execution_enabled: bool = False,
+    require_single_item_opt_in: bool = False,
+) -> CleanupGate:
+    """Wire a CleanupGate with the real adapters.
+
+    Explicit evidence lists are used when supplied (the cleanup endpoints pass
+    them); otherwise the persisted snapshot is read.
+    """
+    if candidate_source is None:
+        if (
+            cleanup_events is not None
+            and import_events is not None
+            and library_artifacts is not None
+            and traces is not None
+        ):
+            candidate_source = ReviewCandidateSource(
+                cleanup_events=cleanup_events,
+                import_events=import_events,
+                library_artifacts=library_artifacts,
+                traces=traces,
+                config=config,
+            )
+        else:
+            candidate_source = ReviewCandidateSource.from_db(config)
+    return CleanupGate(
+        candidate_source=candidate_source,
+        torrent_client=torrent_client or QbittorrentTorrentClient(config),
+        config=config,
+        require_execution_enabled=require_execution_enabled,
+        require_single_item_opt_in=require_single_item_opt_in,
+    )
+
+
+def execution_gate(config: Config) -> CleanupGate:
+    """Gate for paths that would perform a real delete.
+
+    Unlike the precheck-only gate this one fails closed while execution is
+    disabled or single-item execution is not allowed.
+    """
+    return cleanup_gate(
+        config,
+        require_execution_enabled=True,
+        require_single_item_opt_in=True,
+    )
+
+
+def media_id_for_qbit_hash(qbit_hash: str) -> str:
+    """Best-effort media id for a torrent hash from persisted cleanup evidence."""
+    target = str(qbit_hash or "").strip().lower()
+    if not target:
+        return ""
+    for event in db.all_cleanup_events():
+        if str(event.get("torrent_hash") or "").lower() != target:
+            continue
+        media_id = str(event.get("media_id") or "")
+        if media_id:
+            return media_id
+    return ""
 
 
 def _precheck(
@@ -116,82 +237,22 @@ def _precheck(
     config: Config,
     expected_confirmation: str | None = None,
 ) -> dict[str, Any]:
-    cfg = _execution_config(config)
-    candidate = _find_candidate(
-        media_id=media_id,
+    """Delegate the eligibility rules to CleanupGate and keep the old shape."""
+    gate = cleanup_gate(
+        config,
         cleanup_events=cleanup_events,
         import_events=import_events,
         library_artifacts=library_artifacts,
         traces=traces,
-        config=config,
     )
-    reasons: list[str] = []
-    blocking: list[str] = []
-
-    phrase = expected_confirmation or (
-        f"DRY RUN CLEANUP {media_id}"
-        if action == DRY_RUN
-        else f"DELETE SAFE CANDIDATE {media_id}"
+    verdict = gate.check(
+        media_id,
+        qbit_hash,
+        confirmation,
+        action=action,
+        expected_confirmation=expected_confirmation,
     )
-    if cfg["require_confirmation_phrase"] and confirmation != phrase:
-        blocking.append(f"Confirmation phrase must be exactly '{phrase}'.")
-
-    if cfg["max_items_per_request"] != 1:
-        blocking.append("Configuration must limit cleanup execution to one item per request.")
-
-    if candidate is None:
-        blocking.append("No cleanup review candidate exists for the supplied media_id.")
-        return {
-            "allowed": False,
-            "reasons": reasons,
-            "blocking_reasons": blocking,
-            "candidate": None,
-            "qbit_live": {},
-            "config": cfg,
-        }
-
-    candidate_hash = str(candidate.get("torrent_hash") or "").lower()
-    supplied_hash = str(qbit_hash or "").lower()
-    if not supplied_hash or supplied_hash != candidate_hash:
-        blocking.append("Supplied qbit_hash does not match the candidate torrent hash.")
-
-    if candidate.get("review_class") != cfg["allowed_review_class"]:
-        blocking.append(
-            f"Candidate review_class is {candidate.get('review_class')}; only "
-            f"{cfg['allowed_review_class']} is allowed."
-        )
-    else:
-        reasons.append("Candidate is a Safe Review Candidate.")
-
-    if candidate.get("match_strength") not in cfg["allowed_match_strengths"]:
-        blocking.append(
-            f"Match strength {candidate.get('match_strength')} is not allowed for execution."
-        )
-    else:
-        reasons.append(f"Match strength {candidate.get('match_strength')} is allowed.")
-
-    if not candidate.get("library_file_exists"):
-        blocking.append("Library file is not verified as present.")
-    else:
-        reasons.append("Library file is verified present.")
-
-    qbit_present, qbit_live = _live_torrent_present(config, supplied_hash)
-    if not qbit_present:
-        blocking.append("Retained qBittorrent item is not currently present.")
-    else:
-        reasons.append("Retained qBittorrent item is currently present.")
-
-    if candidate.get("risk_reasons"):
-        blocking.append("Candidate has risk reasons and cannot be executed.")
-
-    return {
-        "allowed": not blocking,
-        "reasons": reasons,
-        "blocking_reasons": blocking,
-        "candidate": candidate,
-        "qbit_live": qbit_live,
-        "config": cfg,
-    }
+    return verdict.as_precheck_evidence()
 
 
 def _log_execution(
